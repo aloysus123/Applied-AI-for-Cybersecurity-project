@@ -1005,17 +1005,29 @@ def process_code_pairs(
     )
     return len(processed_pairs)
 
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_file, "w", encoding="utf-8") as out:
-        json.dump(processed_pairs, out, indent=2, ensure_ascii=False)
-
-    logger.info("Code Pairs processed: %d Python pairs saved to %s", len(processed_pairs), output_file.name)
-    return len(processed_pairs)
-
 
 # ==============================================================================
 # PIPELINE ORCHESTRATION & SUMMARY
 # ==============================================================================
+
+def _index_into_chromadb(
+    processed_dir: Path,
+    chroma_dir: Optional[Path] = None,
+    reset_db: bool = False,
+) -> Dict[str, Any]:
+    """Import RAG engine safely regardless of working directory and build ChromaDB index."""
+    ai_scanner_dir = Path(__file__).resolve().parent.parent
+    if str(ai_scanner_dir) not in sys.path:
+        sys.path.insert(0, str(ai_scanner_dir))
+
+    from app.core.rag_engine import build_knowledge_base
+
+    return build_knowledge_base(
+        processed_dir=processed_dir,
+        db_dir=chroma_dir,
+        reset=reset_db,
+    )
+
 
 def run_ingestion_pipeline(
     raw_dir: Path,
@@ -1025,76 +1037,121 @@ def run_ingestion_pipeline(
     skip_code_pairs: bool = False,
     max_cves: int = 5000,
     max_code_pairs: int = 1000,
+    index_only: bool = False,
+    skip_chroma: bool = False,
+    reset_db: bool = False,
+    chroma_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Coordinates the full dataset ingestion and filtering workflow."""
+    """Coordinates dataset preprocessing and local ChromaDB RAG indexing."""
     start_time = time.time()
     logger.info("=================================================================")
     logger.info("STARTING KNOWLEDGE BASE INGESTION & FILTERING PIPELINE")
     logger.info("Raw Directory:       %s", raw_dir)
     logger.info("Processed Directory: %s", processed_dir)
     logger.info("Target Bandit CWEs:  %d categories", len(BANDIT_TARGET_CWES))
+    logger.info("Mode:                %s", "ChromaDB index-only" if index_only else "Full pipeline")
     logger.info("=================================================================")
 
     processed_dir.mkdir(parents=True, exist_ok=True)
+    summary_file = processed_dir / "ingestion_summary.json"
 
-    summary: Dict[str, Any] = {
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "bandit_target_cwes": sorted(BANDIT_TARGET_CWES),
-        "results": {},
-    }
-
-    # 1. MITRE CWE CSV
-    cwe_input = raw_dir / "CWE"
-    cwe_output = processed_dir / "cwe_mitre.json"
-    cwe_count = process_cwe_dataset(cwe_input, cwe_output)
-    summary["results"]["mitre_cwe"] = {"count": cwe_count, "path": str(cwe_output)}
-
-    # 2. OWASP Top 10 Markdown
-    top10_input = raw_dir / "Top10"
-    top10_output = processed_dir / "owasp_top10.json"
-    top10_count = process_owasp_top10(top10_input, top10_output)
-    summary["results"]["owasp_top10"] = {"count": top10_count, "path": str(top10_output)}
-
-    # 3. OWASP Cheat Sheets Markdown (Python + Universal)
-    cheats_input = raw_dir / "cheatsheets"
-    cheats_output = processed_dir / "cheatsheets.json"
-    cheats_count = process_cheatsheets(cheats_input, cheats_output)
-    summary["results"]["cheatsheets"] = {"count": cheats_count, "path": str(cheats_output)}
-
-    # 4. CVE Records JSON (Python + Bandit CWE)
-    if not skip_cve:
-        cve_input = raw_dir / "cvelistV5-main"
-        if not cve_input.exists():
-            cve_input = raw_dir / "cve"
-        cve_output = processed_dir / "cve_nvd.json"
-        cve_count = process_cve_dataset(
-            cve_input, cve_output, target_years=cve_years, max_cves=max_cves
-        )
-        summary["results"]["cve_nvd"] = {"count": cve_count, "path": str(cve_output)}
+    if index_only:
+        summary: Dict[str, Any] = {}
+        if summary_file.is_file():
+            try:
+                with open(summary_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    summary = loaded
+            except Exception as exc:
+                logger.warning("Could not load existing summary (%s); starting fresh metadata.", exc)
+        summary.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        summary.setdefault("bandit_target_cwes", sorted(BANDIT_TARGET_CWES))
+        summary.setdefault("results", {})
     else:
-        logger.info("Skipping CVE ingestion (--skip-cve requested).")
-        summary["results"]["cve_nvd"] = {"count": 0, "status": "skipped"}
+        summary = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "bandit_target_cwes": sorted(BANDIT_TARGET_CWES),
+            "results": {},
+        }
 
-    # 5. Code Pairs / CVEfixes SQL
-    if not skip_code_pairs:
-        pairs_input = raw_dir / "code_pairs"
-        pairs_output = processed_dir / "code_pairs.json"
-        cve_source_dir = raw_dir / "cvelistV5-main"
-        if not cve_source_dir.exists():
-            cve_source_dir = raw_dir / "cve"
-        pairs_count = process_code_pairs(
-            pairs_input, pairs_output, cve_root=cve_source_dir, max_pairs=max_code_pairs
+        # 1. MITRE CWE CSV
+        cwe_input = raw_dir / "CWE"
+        cwe_output = processed_dir / "cwe_mitre.json"
+        cwe_count = process_cwe_dataset(cwe_input, cwe_output)
+        summary["results"]["mitre_cwe"] = {"count": cwe_count, "path": str(cwe_output)}
+
+        # 2. OWASP Top 10 Markdown
+        top10_input = raw_dir / "Top10"
+        top10_output = processed_dir / "owasp_top10.json"
+        top10_count = process_owasp_top10(top10_input, top10_output)
+        summary["results"]["owasp_top10"] = {"count": top10_count, "path": str(top10_output)}
+
+        # 3. OWASP Cheat Sheets Markdown (Python + Universal)
+        cheats_input = raw_dir / "cheatsheets"
+        cheats_output = processed_dir / "cheatsheets.json"
+        cheats_count = process_cheatsheets(cheats_input, cheats_output)
+        summary["results"]["cheatsheets"] = {"count": cheats_count, "path": str(cheats_output)}
+
+        # 4. CVE Records JSON (Python + Bandit CWE)
+        if not skip_cve:
+            cve_input = raw_dir / "cvelistV5-main"
+            if not cve_input.exists():
+                cve_input = raw_dir / "cve"
+            cve_output = processed_dir / "cve_nvd.json"
+            cve_count = process_cve_dataset(
+                cve_input, cve_output, target_years=cve_years, max_cves=max_cves
+            )
+            summary["results"]["cve_nvd"] = {"count": cve_count, "path": str(cve_output)}
+        else:
+            logger.info("Skipping CVE ingestion (--skip-cve requested).")
+            summary["results"]["cve_nvd"] = {"count": 0, "status": "skipped"}
+
+        # 5. Code Pairs / CVEfixes SQL
+        if not skip_code_pairs:
+            pairs_input = raw_dir / "code_pairs"
+            pairs_output = processed_dir / "code_pairs.json"
+            cve_source_dir = raw_dir / "cvelistV5-main"
+            if not cve_source_dir.exists():
+                cve_source_dir = raw_dir / "cve"
+            pairs_count = process_code_pairs(
+                pairs_input, pairs_output, cve_root=cve_source_dir, max_pairs=max_code_pairs
+            )
+            summary["results"]["code_pairs"] = {"count": pairs_count, "path": str(pairs_output)}
+        else:
+            logger.info("Skipping Code Pairs ingestion (--skip-code-pairs requested).")
+            summary["results"]["code_pairs"] = {"count": 0, "status": "skipped"}
+
+    # 6. ChromaDB Offline Vector Indexing
+    if not skip_chroma:
+        logger.info("--> Indexing processed datasets into local ChromaDB...")
+        chroma_stats = _index_into_chromadb(
+            processed_dir=processed_dir,
+            chroma_dir=chroma_dir,
+            reset_db=reset_db,
         )
-        summary["results"]["code_pairs"] = {"count": pairs_count, "path": str(pairs_output)}
+        chroma_entry = {
+            "total_chunks": chroma_stats["total_chunks"],
+            "cwes_indexed": len(chroma_stats["cwes_indexed"]),
+            "by_doc_type": chroma_stats["by_doc_type"],
+            "path": chroma_stats["db_dir"],
+        }
+        summary["results"]["chroma_db"] = chroma_entry
+        if index_only:
+            summary["chroma_index_summary"] = {
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                **chroma_entry,
+            }
     else:
-        logger.info("Skipping Code Pairs ingestion (--skip-code-pairs requested).")
-        summary["results"]["code_pairs"] = {"count": 0, "status": "skipped"}
+        logger.info("Skipping ChromaDB indexing (--skip-chroma requested).")
+        if not index_only:
+            summary["results"]["chroma_db"] = {"total_chunks": 0, "status": "skipped"}
 
     total_time = time.time() - start_time
-    summary["total_runtime_seconds"] = round(total_time, 2)
+    if not index_only:
+        summary["total_runtime_seconds"] = round(total_time, 2)
 
     # Save summary report
-    summary_file = processed_dir / "ingestion_summary.json"
     with open(summary_file, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
@@ -1156,6 +1213,27 @@ def main():
         action="store_true",
         help="Skip Code Pairs / CVEfixes ingestion",
     )
+    parser.add_argument(
+        "--index-only",
+        action="store_true",
+        help="Skip raw preprocessing and index existing processed JSONs into ChromaDB",
+    )
+    parser.add_argument(
+        "--skip-chroma",
+        action="store_true",
+        help="Skip ChromaDB vector store indexing",
+    )
+    parser.add_argument(
+        "--reset-db",
+        action="store_true",
+        help="Delete and rebuild the ChromaDB collection cleanly",
+    )
+    parser.add_argument(
+        "--chroma-dir",
+        type=Path,
+        default=None,
+        help="Override target ChromaDB storage directory (default: CHROMA_DB_DIR or ai_scanner/data/chroma_db)",
+    )
 
     args = parser.parse_args()
     target_years = [y.strip() for y in args.cve_years.split(",") if y.strip()] if args.cve_years else None
@@ -1168,6 +1246,10 @@ def main():
         skip_code_pairs=args.skip_code_pairs,
         max_cves=args.max_cves,
         max_code_pairs=args.max_code_pairs,
+        index_only=args.index_only,
+        skip_chroma=args.skip_chroma,
+        reset_db=args.reset_db,
+        chroma_dir=args.chroma_dir,
     )
 
 

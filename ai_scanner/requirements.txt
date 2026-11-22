@@ -1,1 +1,6 @@
 bandit>=1.7.0
+chromadb>=0.5.0  # Includes local ONNX Runtime + all-MiniLM-L6-v2 offline embedder
+requests>=2.31.0  # Local Ollama HTTP orchestration
+# Optional offline embedding backends (uncomment if switching from default ONNX):
+# sentence-transformers>=2.6.0
+

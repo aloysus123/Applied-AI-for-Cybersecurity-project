@@ -42,7 +42,32 @@
     "code_pairs": {
       "count": 766,
       "path": "C:\\Users\\aloyt\\Documents\\School\\Year 2\\Y2S2\\Applied AI for Cybersecurity Project\\Assignment\\Applied-AI-for-Cybersecurity-project\\ai_scanner\\data\\processed\\code_pairs.json"
+    },
+    "chroma_db": {
+      "total_chunks": 282,
+      "cwes_indexed": 21,
+      "by_doc_type": {
+        "cwe_guidance": 21,
+        "owasp_top10": 18,
+        "owasp_cheatsheet": 163,
+        "code_patch": 49,
+        "cve_reference": 31
+      },
+      "path": "C:\\Users\\aloyt\\Documents\\School\\Year 2\\Y2S2\\Applied AI for Cybersecurity Project\\Assignment\\Applied-AI-for-Cybersecurity-project\\ai_scanner\\data\\chroma_db"
     }
   },
-  "total_runtime_seconds": 46.32
+  "total_runtime_seconds": 46.32,
+  "chroma_index_summary": {
+    "timestamp": "2026-11-22T06:01:03Z",
+    "total_chunks": 282,
+    "cwes_indexed": 21,
+    "by_doc_type": {
+      "cwe_guidance": 21,
+      "owasp_top10": 18,
+      "owasp_cheatsheet": 163,
+      "code_patch": 49,
+      "cve_reference": 31
+    },
+    "path": "C:\\Users\\aloyt\\Documents\\School\\Year 2\\Y2S2\\Applied AI for Cybersecurity Project\\Assignment\\Applied-AI-for-Cybersecurity-project\\ai_scanner\\data\\chroma_db"
+  }
 }

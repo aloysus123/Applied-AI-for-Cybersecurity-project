@@ -1,16 +1,28 @@
 """
-Unit tests for Bandit SAST Engine and CWE Mapping.
+Unit and integration tests for Bandit SAST Engine, CWE Mapping, and Offline RAG Engine.
 """
 
+import gc
 import os
+import shutil
 import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 # Ensure ai_scanner is on the Python path
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from app.core.rag_engine import (
+    ChromaStorageConfig,
+    RAGEngine,
+    normalize_cwe_id,
+    retrieve_context,
+    retrieve_for_findings,
+)
 from app.core.scanner import BanditScanner, scan_code, scan_directory
 
 
@@ -112,6 +124,149 @@ class TestBanditScanner(unittest.TestCase):
             self.assertIn("cwe_id", item)
             self.assertIn("line_number", item)
             self.assertIn("code_snippet", item)
+
+
+class _DummyStorageHook:
+    """Minimal mock of Seth's storage_crypto hook for testing lifecycle coordination."""
+
+    def __init__(self):
+        self.prepared: list[tuple[Path, bool]] = []
+        self.sealed: list[tuple[Path, bool]] = []
+
+    def prepare_chroma_dir(self, db_dir: Path, key):
+        self.prepared.append((db_dir, bool(key)))
+
+    def seal_chroma_dir(self, db_dir: Path, key):
+        self.sealed.append((db_dir, bool(key)))
+
+
+class TestRAGEngine(unittest.TestCase):
+    """Test suite for offline ChromaDB RAG indexing and CWE-filtered retrieval."""
+
+    def test_cwe_normalization(self):
+        """Normalize diverse CWE formats cleanly into canonical CWE-N strings."""
+        self.assertEqual(normalize_cwe_id(78), "CWE-78")
+        self.assertEqual(normalize_cwe_id("78"), "CWE-78")
+        self.assertEqual(normalize_cwe_id("cwe-089"), "CWE-89")
+        self.assertEqual(normalize_cwe_id("CWE-259"), "CWE-259")
+        self.assertEqual(normalize_cwe_id(None), "CWE-UNKNOWN")
+        self.assertEqual(normalize_cwe_id("invalid"), "CWE-UNKNOWN")
+
+    def test_isolated_db_dir_and_encryption_config(self):
+        """Verify CHROMA_DB_DIR, CHROMA_ENCRYPTION_KEY handling, and isolated indexing."""
+        temp_dir = tempfile.mkdtemp(prefix="rag_isolated_")
+        fake_secret = "unit-test-aes256-key-do-not-leak"
+        hook = _DummyStorageHook()
+        engine = None
+        try:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "CHROMA_DB_DIR": temp_dir,
+                    "CHROMA_ENCRYPTION_KEY": fake_secret,
+                },
+            ):
+                cfg = ChromaStorageConfig(
+                    collection_name="test_isolated_kb",
+                    storage_hook=hook,
+                )
+                self.assertEqual(cfg.db_dir, Path(temp_dir))
+                self.assertTrue(cfg.has_encryption_key)
+                self.assertNotIn(fake_secret, repr(cfg))
+
+                engine = RAGEngine(config=cfg)
+                self.assertEqual(len(hook.prepared), 1)
+                self.assertEqual(hook.prepared[0], (Path(temp_dir), True))
+
+                summary = engine.index_processed_data(
+                    max_sections_per_sheet=1,
+                    max_cvefixes_per_cwe=1,
+                    max_cves_per_cwe=1,
+                )
+                self.assertGreater(summary["total_chunks"], 0)
+                self.assertIn("CWE-78", summary["cwes_indexed"])
+
+                res = engine.retrieve_context(
+                    "CWE-78",
+                    "subprocess.Popen(user_cmd, shell=True)",
+                    top_k=3,
+                )
+                self.assertTrue(res["filter_applied"])
+                self.assertGreater(res["total_matches"], 0)
+                for chunk in res["chunks"]:
+                    self.assertEqual(chunk["cwe_id"], "CWE-78")
+
+                engine.close()
+                self.assertEqual(len(hook.sealed), 1)
+        finally:
+            engine = None
+            gc.collect()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_deterministic_cwe_filtering_on_core_cwes(self):
+        """Verify metadata filtering returns matching CWE docs and Python patches."""
+        cases = [
+            ("CWE-78", "subprocess.Popen(f'ping -c 1 {host}', shell=True)"),
+            ("CWE-89", "cursor.execute(f\"SELECT * FROM users WHERE username = '{username}'\")"),
+            ("CWE-259", "DB_PASSWORD = 'SuperSecretPassword2026!'"),
+            ("CWE-327", "digest = hashlib.md5(data).hexdigest()"),
+            ("CWE-502", "obj = pickle.loads(base64.b64decode(raw_cookie))"),
+        ]
+        for cwe_id, snippet in cases:
+            with self.subTest(cwe_id=cwe_id):
+                result = retrieve_context(cwe_id=cwe_id, code_snippet=snippet, top_k=5)
+                self.assertEqual(result["cwe_id"], cwe_id)
+                self.assertTrue(result["filter_applied"])
+                self.assertGreater(result["total_matches"], 0)
+                self.assertTrue(result["formatted_context"])
+
+                doc_types = set()
+                for chunk in result["chunks"]:
+                    self.assertEqual(chunk["cwe_id"], cwe_id)
+                    doc_types.add(chunk["doc_type"])
+
+                self.assertIn("code_patch", doc_types)
+                self.assertTrue(
+                    doc_types.intersection({"cwe_guidance", "owasp_cheatsheet", "owasp_top10"}),
+                    f"Expected guidance/OWASP chunk for {cwe_id}, got {doc_types}",
+                )
+
+    def test_fallback_for_unknown_or_unindexed_cwe(self):
+        """Unknown or unindexed CWEs should fall back cleanly to semantic search."""
+        for cwe in ("CWE-UNKNOWN", "CWE-999999"):
+            with self.subTest(cwe=cwe):
+                res = retrieve_context(
+                    cwe_id=cwe,
+                    code_snippet="subprocess.Popen(user_input, shell=True)",
+                    top_k=3,
+                )
+                self.assertFalse(res["filter_applied"])
+                self.assertGreater(res["total_matches"], 0)
+                self.assertEqual(len(res["chunks"]), res["total_matches"])
+
+
+class TestBanditToRAGPipeline(unittest.TestCase):
+    """End-to-end integration tests piping Bandit SAST findings into RAG retrieval."""
+
+    def test_sample_vuln_code_bandit_to_rag(self):
+        """Scan sample_vuln_code/ with Bandit and enrich each finding with RAG context."""
+        sample_dir = os.path.join(os.path.dirname(__file__), "sample_vuln_code")
+        findings = scan_directory(sample_dir)
+        self.assertGreaterEqual(len(findings), 3)
+
+        enriched = retrieve_for_findings(findings, top_k=4)
+        self.assertEqual(len(enriched), len(findings))
+
+        found_cwes = {item["cwe_id"] for item in enriched}
+        self.assertTrue({"CWE-78", "CWE-89", "CWE-259"}.issubset(found_cwes))
+
+        for item in enriched:
+            rag_ctx = item.get("rag_context", {})
+            self.assertEqual(rag_ctx.get("cwe_id"), item["cwe_id"])
+            self.assertTrue(rag_ctx.get("filter_applied"))
+            self.assertGreater(rag_ctx.get("total_matches", 0), 0)
+            for chunk in rag_ctx["chunks"]:
+                self.assertEqual(chunk["cwe_id"], item["cwe_id"])
 
 
 if __name__ == "__main__":
