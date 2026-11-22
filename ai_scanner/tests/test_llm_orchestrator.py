@@ -301,6 +301,16 @@ class TestLLMOrchestratorAndE2EPipeline(unittest.TestCase):
         self.assertEqual(report["summary"]["errors"], 0)
         self.assertEqual(len(captured_payloads), report["summary"]["total_findings"])
 
+        timing = report.get("timing", {})
+        self.assertEqual(
+            set(timing.keys()),
+            {"sast_ms", "rag_ms", "llm_ms", "total_ms", "total_seconds"},
+        )
+        for key, val in timing.items():
+            self.assertIsInstance(val, (int, float), f"{key} should be numeric")
+            self.assertGreaterEqual(val, 0)
+        self.assertGreaterEqual(timing["total_ms"], timing["sast_ms"])
+
         for call in captured_payloads:
             body = call["json"]
             self.assertEqual(body["model"], "qwen2.5-coder:7b")
@@ -320,6 +330,9 @@ class TestLLMOrchestratorAndE2EPipeline(unittest.TestCase):
             report = orchestrator.run_hybrid_scan(code="def add(a: int, b: int) -> int:\n    return a + b\n")
         self.assertEqual(report["summary"]["total_findings"], 0)
         self.assertEqual(report["results"], [])
+        self.assertIn("timing", report)
+        self.assertEqual(report["timing"]["llm_ms"], 0.0)
+        self.assertGreaterEqual(report["timing"]["total_ms"], 0.0)
         mock_post.assert_not_called()
 
 

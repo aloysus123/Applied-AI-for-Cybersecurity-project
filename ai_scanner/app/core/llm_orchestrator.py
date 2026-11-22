@@ -847,6 +847,8 @@ class LLMOrchestrator:
         if code is None and target_path is None:
             raise ValueError("Provide either `code` or `target_path` to run_hybrid_scan.")
 
+        scan_start = time.perf_counter()
+        sast_start = time.perf_counter()
         if code is not None:
             target_label = "<inline_code>"
             findings = self.scanner.scan_code(code)
@@ -854,6 +856,7 @@ class LLMOrchestrator:
             target_str = str(target_path)
             target_label = target_str
             findings = self.scanner.scan_path(target_str)
+        sast_ms = (time.perf_counter() - sast_start) * 1000.0
 
         total_findings = len(findings)
         summary: dict[str, Any] = {
@@ -867,10 +870,23 @@ class LLMOrchestrator:
         }
 
         if total_findings == 0:
+            total_ms = (time.perf_counter() - scan_start) * 1000.0
+            total_seconds = round(total_ms / 1000.0, 2)
+            logger.info(
+                "Hybrid scan complete total_findings=0 analyzed=0 total_seconds=%.2f",
+                total_seconds,
+            )
             return {
                 "target": target_label,
                 "model": self.config.model,
                 "summary": summary,
+                "timing": {
+                    "sast_ms": round(sast_ms, 2),
+                    "rag_ms": 0.0,
+                    "llm_ms": 0.0,
+                    "total_ms": round(total_ms, 2),
+                    "total_seconds": total_seconds,
+                },
                 "results": [],
             }
 
@@ -878,13 +894,18 @@ class LLMOrchestrator:
         rag = self._get_rag_engine(db_dir=db_dir)
         file_cache: dict[str, str] = {}
         results: list[dict[str, Any]] = []
+        rag_ms = 0.0
+        llm_ms = 0.0
 
         for finding in selected:
+            rag_start = time.perf_counter()
             rag_ctx = rag.retrieve_context(
                 cwe_id=finding.get("cwe_id", "CWE-UNKNOWN"),
                 code_snippet=finding.get("code_snippet", ""),
                 top_k=top_k,
             )
+            rag_ms += (time.perf_counter() - rag_start) * 1000.0
+
             source_text = (
                 code
                 if code is not None
@@ -910,6 +931,7 @@ class LLMOrchestrator:
                 summary["analyzed"] += 1
                 continue
 
+            llm_start = time.perf_counter()
             try:
                 triage = self.analyze_finding(
                     finding=finding,
@@ -950,11 +972,29 @@ class LLMOrchestrator:
                         "total_matches": rag_ctx.get("total_matches"),
                     },
                 })
+            finally:
+                llm_ms += (time.perf_counter() - llm_start) * 1000.0
+
+        total_ms = (time.perf_counter() - scan_start) * 1000.0
+        total_seconds = round(total_ms / 1000.0, 2)
+        logger.info(
+            "Hybrid scan complete total_findings=%d analyzed=%d total_seconds=%.2f",
+            total_findings,
+            summary["analyzed"],
+            total_seconds,
+        )
 
         return {
             "target": target_label,
             "model": self.config.model,
             "summary": summary,
+            "timing": {
+                "sast_ms": round(sast_ms, 2),
+                "rag_ms": round(rag_ms, 2),
+                "llm_ms": round(llm_ms, 2),
+                "total_ms": round(total_ms, 2),
+                "total_seconds": total_seconds,
+            },
             "results": results,
         }
 

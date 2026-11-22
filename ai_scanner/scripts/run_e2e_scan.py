@@ -15,6 +15,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -165,6 +166,7 @@ def main() -> int:
         help="Simulate local Ollama responses offline using grounded ChromaDB patches.",
     )
     args = parser.parse_args()
+    overall_start = time.perf_counter()
 
     config = OllamaConfig(base_url=args.base_url, model=args.model)
     scanner = BanditScanner()
@@ -264,11 +266,25 @@ def main() -> int:
     print(f"Summary: {json.dumps(report['summary'])}")
     for idx, item in enumerate(report["results"], start=1):
         f = item.get("finding", {})
-        print(f"\n--- Finding #{idx}: {f.get('test_id')} / {f.get('cwe_id')} (line {f.get('line_number')}) ---")
+        latency_ms = (item.get("security_metadata") or {}).get("latency_ms")
+        latency_note = f" | LLM latency: {latency_ms / 1000.0:.2f}s" if latency_ms is not None else ""
+        print(
+            f"\n--- Finding #{idx}: {f.get('test_id')} / {f.get('cwe_id')} "
+            f"(line {f.get('line_number')}){latency_note} ---"
+        )
         if "error" in item:
             print(f"Error: {item['error']}")
         else:
             print(item["markdown_report"])
+
+    wall_elapsed_s = time.perf_counter() - overall_start
+    timing = report.get("timing") or {}
+    print("\n[Scan Timing]")
+    print(f"  Stage 1 (Bandit SAST):  {timing.get('sast_ms', 0.0) / 1000.0:.2f}s ({timing.get('sast_ms', 0.0):.2f} ms)")
+    print(f"  Stage 2 (ChromaDB RAG): {timing.get('rag_ms', 0.0) / 1000.0:.2f}s ({timing.get('rag_ms', 0.0):.2f} ms)")
+    print(f"  Stage 3 (Ollama LLM):   {timing.get('llm_ms', 0.0) / 1000.0:.2f}s ({timing.get('llm_ms', 0.0):.2f} ms)")
+    print(f"  Pipeline Total:         {timing.get('total_seconds', 0.0):.2f}s ({timing.get('total_ms', 0.0):.2f} ms)")
+    print(f"  Wall-Clock Elapsed:     {wall_elapsed_s:.2f}s")
 
     return 0
 
