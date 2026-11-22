@@ -23,9 +23,7 @@ ai_scanner/.env
 # === Local Persistent Storage & Databases ===
 ai_scanner/data/raw/*
 !ai_scanner/data/raw/.gitkeep
-ai_scanner/data/processed/*
 !ai_scanner/data/processed/.gitkeep
-ai_scanner/data/chroma_db/*
 !ai_scanner/data/chroma_db/.gitkeep
 ai_scanner/data/users.db
 *.db
