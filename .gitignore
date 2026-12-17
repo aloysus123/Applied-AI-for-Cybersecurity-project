@@ -13,6 +13,15 @@ __pycache__/
 *$py.class
 *.so
 .pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# === Logs ===
+*.log
+logs/
 
 # === Environment Variables & Secrets ===
 .env
@@ -23,12 +32,17 @@ ai_scanner/.env
 # === Local Persistent Storage & Databases ===
 ai_scanner/data/raw/*
 !ai_scanner/data/raw/.gitkeep
+ai_scanner/data/processed/*
 !ai_scanner/data/processed/.gitkeep
+ai_scanner/data/chroma_db/*
 !ai_scanner/data/chroma_db/.gitkeep
 ai_scanner/data/chroma_db/*
 ai_scanner/data/users.db
 *.db
+*.db-*
+*.sqlite
 *.sqlite3
+*.sqlite3-*
 
 # === TLS Certificates & Keys ===
 ai_scanner/infra/nginx/certs/*
