@@ -172,6 +172,19 @@ class BanditScanner:
     def __init__(self, bandit_command: Optional[list[str]] = None):
         self.bandit_command = bandit_command or _resolve_bandit_command()
 
+    @staticmethod
+    def _build_bandit_env() -> dict[str, str]:
+        """Ensure stevedore/Bandit entry-point cache writes to a writable temp dir."""
+        env = os.environ.copy()
+        cache_dir = os.path.join(tempfile.gettempdir(), "sentinelcode_bandit_cache")
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            env["XDG_CACHE_HOME"] = cache_dir
+            env["LOCALAPPDATA"] = cache_dir
+        except OSError:
+            pass
+        return env
+
     def scan_code(self, raw_code: str) -> list[dict[str, Any]]:
         """
         Scan a raw Python code string with Bandit.
@@ -202,7 +215,8 @@ class BanditScanner:
                 cmd,
                 capture_output=True,
                 text=True,
-                check=False
+                check=False,
+                env=self._build_bandit_env(),
             )
             stdout = res.stdout.strip()
             if not stdout:
@@ -254,7 +268,8 @@ class BanditScanner:
             cmd,
             capture_output=True,
             text=True,
-            check=False
+            check=False,
+            env=self._build_bandit_env(),
         )
         stdout = res.stdout.strip()
         if not stdout:

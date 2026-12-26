@@ -24,6 +24,7 @@ AI_SCANNER_ROOT = Path(__file__).resolve().parents[1]
 if str(AI_SCANNER_ROOT) not in sys.path:
     sys.path.insert(0, str(AI_SCANNER_ROOT))
 
+from app.core.database import ScanDatabase, get_database
 from app.core.llm_orchestrator import (
     DEFAULT_OLLAMA_BASE_URL,
     DEFAULT_OLLAMA_MODEL,
@@ -161,6 +162,33 @@ def _print_stage_details(
                 print(f"[{msg['role'].upper()}]\n{msg['content']}\n")
 
 
+def _normalize_report_filenames(report: dict[str, Any], target_root: Path) -> None:
+    """Normalize finding filenames relative to target_root using forward slashes."""
+    if not target_root.is_dir():
+        return
+    resolved_root = target_root.resolve()
+    for item in report.get("results") or []:
+        finding = item.get("finding")
+        if not isinstance(finding, dict):
+            continue
+        raw_fn = str(finding.get("filename") or "")
+        if not raw_fn:
+            continue
+        try:
+            rel = Path(raw_fn).resolve().relative_to(resolved_root).as_posix()
+        except ValueError:
+            rel = raw_fn.replace("\\", "/")
+        finding["filename"] = rel
+
+
+def _resolve_cli_user(db: ScanDatabase, user_ident: str | None, user_id: int | None) -> dict[str, Any] | None:
+    if user_id is not None:
+        return db.get_user_by_id(user_id)
+    if user_ident:
+        return db.get_user_by_login(user_ident)
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="End-to-End Hybrid Scanner Runner: Code -> Bandit -> ChromaDB -> Ollama."
@@ -183,8 +211,58 @@ def main() -> int:
         action="store_true",
         help="Simulate local Ollama responses offline using grounded ChromaDB patches.",
     )
+    parser.add_argument(
+        "--user",
+        type=str,
+        default=None,
+        help="Username or email in app.db to save this scan for (syncs to Web UI).",
+    )
+    parser.add_argument(
+        "--user-id",
+        type=int,
+        default=None,
+        help="Numeric user ID in app.db to save this scan for (syncs to Web UI).",
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="Optional path to SQLite database (defaults to ai_scanner/data/app.db).",
+    )
+    parser.add_argument(
+        "--list-users",
+        action="store_true",
+        help="List registered users in app.db and exit.",
+    )
     args = parser.parse_args()
     overall_start = time.perf_counter()
+
+    db = ScanDatabase(db_path=args.db) if args.db is not None else get_database()
+
+    if args.list_users:
+        users = db.list_users()
+        if not users:
+            print("No registered users found in database. Register via the SentinelCode Web UI first.")
+            return 0
+        print(f"Registered users ({len(users)}):")
+        for u in users:
+            print(f"  id={u['id']}  username={u['username']}  email={u.get('email') or '-'}  role={u['role']}")
+        return 0
+
+    sync_user: dict[str, Any] | None = None
+    if args.user is not None or args.user_id is not None:
+        sync_user = _resolve_cli_user(db, args.user, args.user_id)
+        if sync_user is None:
+            ident = args.user if args.user is not None else f"id={args.user_id}"
+            users = db.list_users()
+            print(f"Error: User '{ident}' not found in {db.db_path}.", file=sys.stderr)
+            if users:
+                print("Available users:", file=sys.stderr)
+                for u in users:
+                    print(f"  id={u['id']}  username={u['username']}  email={u.get('email') or '-'}", file=sys.stderr)
+            else:
+                print("No users registered yet. Start the web app (`python ai_scanner/run.py`) and register an account.", file=sys.stderr)
+            return 1
 
     config = OllamaConfig(base_url=args.base_url, model=args.model)
     scanner = BanditScanner()
@@ -274,11 +352,49 @@ def main() -> int:
             max_findings=args.max_findings,
         )
 
+    if args.code is None and args.target.is_dir():
+        _normalize_report_filenames(report, args.target)
+
+    saved_scan_id: int | None = None
+    if sync_user is not None:
+        if args.code is not None:
+            source_type = "snippet"
+            target_name = "cli_snippet.py"
+            source_code_str = args.code
+        elif args.target.is_dir():
+            source_type = "directory"
+            target_name = args.target.name
+            source_code_str = ""
+        else:
+            source_type = "file"
+            target_name = args.target.name
+            try:
+                source_code_str = args.target.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                source_code_str = ""
+
+        # Preserve code_snippet on each finding for Web UI diff rendering
+        for item, orig_finding in zip(report.get("results") or [], findings_to_process):
+            f_dict = item.get("finding")
+            if isinstance(f_dict, dict) and not f_dict.get("code_snippet"):
+                f_dict["code_snippet"] = orig_finding.get("code_snippet", "")
+
+        saved_scan_id = db.save_scan(
+            user_id=int(sync_user["id"]),
+            target_name=target_name,
+            report=report,
+            source_type=source_type,
+            status="completed",
+            source_code=source_code_str,
+        )
+
     if args.as_json:
         if args.show_prompt:
             report["prompts"] = [
                 {"messages": msgs, "prompt_meta": meta} for msgs, meta in prompts
             ]
+        if saved_scan_id is not None:
+            report["saved_scan_id"] = saved_scan_id
         print(json.dumps(report, indent=2))
         return 0
 
@@ -314,6 +430,11 @@ def main() -> int:
     print(f"  Stage 3 (Ollama LLM):   {timing.get('llm_ms', 0.0) / 1000.0:.2f}s ({timing.get('llm_ms', 0.0):.2f} ms)")
     print(f"  Pipeline Total:         {timing.get('total_seconds', 0.0):.2f}s ({timing.get('total_ms', 0.0):.2f} ms)")
     print(f"  Wall-Clock Elapsed:     {wall_elapsed_s:.2f}s")
+
+    if saved_scan_id is not None and sync_user is not None:
+        print("\n[Web UI Sync]")
+        print(f"  Saved Scan ID: #{saved_scan_id} for user '{sync_user['username']}' ({db.db_path})")
+        print("  View in Web UI: http://127.0.0.1:5000")
 
     return 0
 
