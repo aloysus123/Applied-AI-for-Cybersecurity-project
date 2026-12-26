@@ -35,6 +35,11 @@ DEFAULT_COLLECTION_NAME = "vuln_knowledge_base"
 DEFAULT_EMBEDDING_BACKEND = "onnx"
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 DEFAULT_OLLAMA_EMBED_MODEL = "nomic-embed-text"
+DEFAULT_SEMANTIC_DISTANCE_THRESHOLD = 0.6
+
+TIER_1_CWE = "tier_1_cwe"
+TIER_2_SEMANTIC = "tier_2_semantic"
+TIER_3_ZERO_SHOT = "tier_3_zero_shot"
 
 # Target CWEs aligned with Bandit SAST coverage (ingest_dataset.py + B113 CWE-400)
 BANDIT_CORE_CWES: set[str] = {
@@ -610,6 +615,11 @@ class ChromaStorageConfig:
     )
     embedding_model: str = field(
         default_factory=lambda: os.environ.get("RAG_EMBEDDING_MODEL", "").strip()
+    )
+    semantic_distance_threshold: float = field(
+        default_factory=lambda: float(
+            os.environ.get("RAG_SEMANTIC_DISTANCE_THRESHOLD", str(DEFAULT_SEMANTIC_DISTANCE_THRESHOLD))
+        )
     )
     encryption_key_env: str = "CHROMA_ENCRYPTION_KEY"
     storage_hook: Optional[Any] = field(default=None, repr=False)
@@ -1252,12 +1262,30 @@ class RAGEngine:
         return results
 
     @staticmethod
-    def _format_context_block(cwe_id: str, chunks: list[dict[str, Any]]) -> str:
+    def _format_context_block(
+        cwe_id: str,
+        chunks: list[dict[str, Any]],
+        retrieval_tier: str = TIER_1_CWE,
+        zero_shot_guardrail: bool = False,
+        semantic_threshold: float = DEFAULT_SEMANTIC_DISTANCE_THRESHOLD,
+    ) -> str:
         """Format retrieved chunks into a structured context prompt block for local LLM triage."""
-        if not chunks:
-            return f"No grounded security context found for {cwe_id}."
+        if zero_shot_guardrail or not chunks:
+            return (
+                f"### Zero-Shot Guardrail Active for {cwe_id} (Tier 3 Fallback)\n"
+                f"No grounded OWASP 2025, NVD CVSS, or Python CVEfixes references matched this finding "
+                f"within the semantic similarity threshold (< {semantic_threshold:.2f} cosine distance).\n"
+                "NO-INVENTED-CVSS GUARDRAIL: Rely strictly on the deterministic Bandit SAST finding "
+                "and verified Python security principles. Do NOT invent or fabricate a CVSS score, "
+                'CVSS vector, or CVE ID—set "cvss_estimate" to null and "cvss_vector" to "".'
+            )
 
-        lines = [f"### Grounded Security Context for {cwe_id} ({len(chunks)} references)"]
+        tier_label = (
+            "Tier 1: Exact CWE Match"
+            if retrieval_tier == TIER_1_CWE
+            else f"Tier 2: Semantic Fallback (< {semantic_threshold:.2f} cosine distance)"
+        )
+        lines = [f"### Grounded Security Context for {cwe_id} ({len(chunks)} references | {tier_label})"]
         for idx, chunk in enumerate(chunks, start=1):
             header = f"[{idx}] ({chunk['doc_type']} | {chunk['source']} | {chunk['cwe_id']})"
             if chunk.get("title"):
@@ -1275,24 +1303,40 @@ class RAGEngine:
         code_snippet: str,
         top_k: int = 5,
         balanced: bool = True,
+        semantic_threshold: Optional[float] = None,
     ) -> dict[str, Any]:
         """
-        Retrieve grounded security context for a CWE and Python code snippet.
-
-        Uses deterministic ChromaDB metadata filtering `where={"cwe_id": cwe_id}`
-        first, falling back to unfiltered semantic similarity if the CWE is
-        unknown or absent from the vector store.
+        3-Tier ChromaDB RAG retrieval for a CWE and Python code snippet:
+          - Tier 1 (`tier_1_cwe`): Exact CWE metadata match (`where={"cwe_id": cwe_id}`).
+          - Tier 2 (`tier_2_semantic`): Unfiltered semantic search keeping only chunks
+            with cosine distance `< semantic_threshold` (default `< 0.6`).
+          - Tier 3 (`tier_3_zero_shot`): Zero-shot guardrail fallback when unmapped or
+            no semantic match satisfies `< semantic_threshold` (activates no-invented-CVSS guardrail).
         """
         norm_cwe = normalize_cwe_id(cwe_id)
         snippet_clean = (code_snippet or "").strip()
+        threshold = (
+            self.config.semantic_distance_threshold
+            if semantic_threshold is None
+            else float(semantic_threshold)
+        )
 
         if top_k <= 0 or self._collection.count() == 0:
             return {
                 "cwe_id": norm_cwe,
+                "retrieval_tier": TIER_3_ZERO_SHOT,
                 "filter_applied": False,
+                "semantic_threshold": threshold,
+                "zero_shot_guardrail": True,
                 "total_matches": 0,
                 "chunks": [],
-                "formatted_context": self._format_context_block(norm_cwe, []),
+                "formatted_context": self._format_context_block(
+                    norm_cwe,
+                    [],
+                    retrieval_tier=TIER_3_ZERO_SHOT,
+                    zero_shot_guardrail=True,
+                    semantic_threshold=threshold,
+                ),
             }
 
         query_text = (
@@ -1302,11 +1346,20 @@ class RAGEngine:
         )
 
         # Log only safe metadata (never log raw user code snippets)
-        logger.debug("RAG query cwe_id=%s snippet_len=%d top_k=%d", norm_cwe, len(snippet_clean), top_k)
+        logger.debug(
+            "RAG query cwe_id=%s snippet_len=%d top_k=%d threshold=%.2f",
+            norm_cwe,
+            len(snippet_clean),
+            top_k,
+            threshold,
+        )
 
         chunks: list[dict[str, Any]] = []
         filter_applied = False
+        retrieval_tier = TIER_3_ZERO_SHOT
+        zero_shot_guardrail = True
 
+        # Tier 1: Exact CWE metadata match
         if norm_cwe != "CWE-UNKNOWN":
             cwe_where: dict[str, Any] = {"cwe_id": norm_cwe}
             matching_meta = self._collection.get(where=cwe_where, include=[])
@@ -1352,16 +1405,41 @@ class RAGEngine:
                 else:
                     chunks = self._query_collection(query_text, n_results=top_k, where=cwe_where)
 
+                if chunks:
+                    retrieval_tier = TIER_1_CWE
+                    zero_shot_guardrail = False
+
+        # Tier 2: Semantic search fallback gated by cosine distance < threshold (default 0.6)
         if not chunks:
             filter_applied = False
-            chunks = self._query_collection(query_text, n_results=top_k, where=None)
+            semantic_query = snippet_clean if snippet_clean else query_text
+            semantic_candidates = self._query_collection(semantic_query, n_results=top_k, where=None)
+            qualified = [c for c in semantic_candidates if float(c.get("distance", 1.0)) < threshold]
+            if qualified:
+                chunks = qualified
+                retrieval_tier = TIER_2_SEMANTIC
+                zero_shot_guardrail = False
+            else:
+                # Tier 3: Zero-shot fallback with no-invented-CVSS guardrail
+                chunks = []
+                retrieval_tier = TIER_3_ZERO_SHOT
+                zero_shot_guardrail = True
 
         return {
             "cwe_id": norm_cwe,
+            "retrieval_tier": retrieval_tier,
             "filter_applied": filter_applied,
+            "semantic_threshold": threshold,
+            "zero_shot_guardrail": zero_shot_guardrail,
             "total_matches": len(chunks),
             "chunks": chunks,
-            "formatted_context": self._format_context_block(norm_cwe, chunks),
+            "formatted_context": self._format_context_block(
+                norm_cwe,
+                chunks,
+                retrieval_tier=retrieval_tier,
+                zero_shot_guardrail=zero_shot_guardrail,
+                semantic_threshold=threshold,
+            ),
         }
 
     def retrieve_for_findings(
@@ -1369,6 +1447,7 @@ class RAGEngine:
         findings: list[dict[str, Any]],
         top_k: int = 5,
         balanced: bool = True,
+        semantic_threshold: Optional[float] = None,
     ) -> list[dict[str, Any]]:
         """Enrich Bandit SAST findings with `rag_context` without mutating caller dicts."""
         enriched: list[dict[str, Any]] = []
@@ -1379,6 +1458,7 @@ class RAGEngine:
                 code_snippet=finding.get("code_snippet", ""),
                 top_k=top_k,
                 balanced=balanced,
+                semantic_threshold=semantic_threshold,
             )
             enriched.append(item)
         return enriched
@@ -1417,14 +1497,16 @@ def retrieve_context(
     top_k: int = 5,
     db_dir: Optional[str | Path] = None,
     balanced: bool = True,
+    semantic_threshold: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Retrieve CWE-filtered ChromaDB security context for a SAST finding."""
+    """Retrieve 3-tier ChromaDB security context for a SAST finding."""
     engine = get_rag_engine(db_dir=db_dir)
     return engine.retrieve_context(
         cwe_id=cwe_id,
         code_snippet=code_snippet,
         top_k=top_k,
         balanced=balanced,
+        semantic_threshold=semantic_threshold,
     )
 
 
@@ -1433,10 +1515,16 @@ def retrieve_for_findings(
     top_k: int = 5,
     db_dir: Optional[str | Path] = None,
     balanced: bool = True,
+    semantic_threshold: Optional[float] = None,
 ) -> list[dict[str, Any]]:
     """Enrich a list of Bandit SAST findings with retrieved RAG context."""
     engine = get_rag_engine(db_dir=db_dir)
-    return engine.retrieve_for_findings(findings=findings, top_k=top_k, balanced=balanced)
+    return engine.retrieve_for_findings(
+        findings=findings,
+        top_k=top_k,
+        balanced=balanced,
+        semantic_threshold=semantic_threshold,
+    )
 
 
 def main() -> None:
@@ -1452,6 +1540,12 @@ def main() -> None:
     parser.add_argument("--cwe", type=str, help="CWE identifier to query (e.g., CWE-78).")
     parser.add_argument("--snippet", type=str, default="", help="Python code snippet for similarity ranking.")
     parser.add_argument("--top-k", type=int, default=5, help="Number of chunks to retrieve (default: 5).")
+    parser.add_argument(
+        "--semantic-threshold",
+        type=float,
+        default=None,
+        help="Max cosine distance for Tier 2 semantic fallback (default: 0.6).",
+    )
     args = parser.parse_args()
 
     if args.build:
@@ -1472,6 +1566,7 @@ def main() -> None:
             code_snippet=args.snippet,
             top_k=args.top_k,
             db_dir=args.db_dir,
+            semantic_threshold=args.semantic_threshold,
         )
         print(json.dumps(result, indent=2))
 

@@ -17,6 +17,10 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from app.core.rag_engine import (
+    DEFAULT_SEMANTIC_DISTANCE_THRESHOLD,
+    TIER_1_CWE,
+    TIER_2_SEMANTIC,
+    TIER_3_ZERO_SHOT,
     ChromaStorageConfig,
     RAGEngine,
     normalize_cwe_id,
@@ -216,7 +220,9 @@ class TestRAGEngine(unittest.TestCase):
             with self.subTest(cwe_id=cwe_id):
                 result = retrieve_context(cwe_id=cwe_id, code_snippet=snippet, top_k=5)
                 self.assertEqual(result["cwe_id"], cwe_id)
+                self.assertEqual(result["retrieval_tier"], TIER_1_CWE)
                 self.assertTrue(result["filter_applied"])
+                self.assertFalse(result["zero_shot_guardrail"])
                 self.assertGreater(result["total_matches"], 0)
                 self.assertTrue(result["formatted_context"])
 
@@ -231,8 +237,8 @@ class TestRAGEngine(unittest.TestCase):
                     f"Expected guidance/OWASP chunk for {cwe_id}, got {doc_types}",
                 )
 
-    def test_fallback_for_unknown_or_unindexed_cwe(self):
-        """Unknown or unindexed CWEs should fall back cleanly to semantic search."""
+    def test_tier2_semantic_fallback_respects_distance_threshold(self):
+        """Unknown/unindexed CWEs with close semantic matches (< 0.6) should use Tier 2."""
         for cwe in ("CWE-UNKNOWN", "CWE-999999"):
             with self.subTest(cwe=cwe):
                 res = retrieve_context(
@@ -241,8 +247,38 @@ class TestRAGEngine(unittest.TestCase):
                     top_k=3,
                 )
                 self.assertFalse(res["filter_applied"])
+                self.assertEqual(res["retrieval_tier"], TIER_2_SEMANTIC)
+                self.assertFalse(res["zero_shot_guardrail"])
+                self.assertEqual(res["semantic_threshold"], DEFAULT_SEMANTIC_DISTANCE_THRESHOLD)
                 self.assertGreater(res["total_matches"], 0)
                 self.assertEqual(len(res["chunks"]), res["total_matches"])
+                for chunk in res["chunks"]:
+                    self.assertLess(chunk["distance"], DEFAULT_SEMANTIC_DISTANCE_THRESHOLD)
+
+    def test_tier3_zero_shot_guardrail_when_above_threshold(self):
+        """Unmapped CWEs with no semantic match under threshold should activate Tier 3 guardrail."""
+        res = retrieve_context(
+            cwe_id="CWE-999999",
+            code_snippet="banana_smoothie_recipe = ['mango', 'oat_milk', 'ice']",
+            top_k=3,
+        )
+        self.assertFalse(res["filter_applied"])
+        self.assertEqual(res["retrieval_tier"], TIER_3_ZERO_SHOT)
+        self.assertTrue(res["zero_shot_guardrail"])
+        self.assertEqual(res["total_matches"], 0)
+        self.assertEqual(res["chunks"], [])
+        self.assertIn("NO-INVENTED-CVSS GUARDRAIL", res["formatted_context"])
+
+        # Also verify explicit strict threshold forces Tier 3 even for security-like snippets
+        res_strict = retrieve_context(
+            cwe_id="CWE-UNKNOWN",
+            code_snippet="subprocess.Popen(user_input, shell=True)",
+            top_k=3,
+            semantic_threshold=0.01,
+        )
+        self.assertEqual(res_strict["retrieval_tier"], TIER_3_ZERO_SHOT)
+        self.assertTrue(res_strict["zero_shot_guardrail"])
+        self.assertEqual(res_strict["chunks"], [])
 
 
 class TestBanditToRAGPipeline(unittest.TestCase):

@@ -19,9 +19,11 @@ from app.core.llm_orchestrator import (
     OllamaConfig,
     build_triage_messages,
     extract_code_window,
+    group_and_prioritize_findings,
     parse_triage_response,
     render_markdown_report,
     sanitize_untrusted_text,
+    verify_patch_code,
 )
 
 
@@ -252,6 +254,279 @@ class TestStructuredOutputParser(unittest.TestCase):
         rendered = render_markdown_report(res_raw)
         self.assertIn("## Patched Code", rendered)
 
+    def test_tier3_zero_shot_guardrail_prompt_and_cvss_stripping(self):
+        """Tier 3 zero-shot fallback injects no-invented-CVSS guardrail and strips hallucinated CVSS."""
+        tier3_rag = {
+            "cwe_id": "CWE-999999",
+            "retrieval_tier": "tier_3_zero_shot",
+            "filter_applied": False,
+            "zero_shot_guardrail": True,
+            "total_matches": 0,
+            "chunks": [],
+            "formatted_context": "### Zero-Shot Guardrail Active for CWE-999999 (Tier 3 Fallback)",
+        }
+        messages, meta = build_triage_messages(
+            finding=self.finding,
+            rag_context=tier3_rag,
+            user_code="custom_sink(user_input)",
+            output_format="json",
+        )
+        self.assertEqual(meta["retrieval_tier"], "tier_3_zero_shot")
+        self.assertTrue(meta["zero_shot_guardrail"])
+        self.assertIn("NO-INVENTED-CVSS GUARDRAIL", messages[0]["content"])
+
+        # Even if the model hallucinates a CVSS score/vector in Tier 3, parser strips it
+        hallucinated = json.dumps({
+            "verdict": "True Positive",
+            "confidence": "Medium",
+            "contextual_risk": {
+                "severity": "High",
+                "cvss_estimate": 9.8,
+                "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "rationale": "Custom sink may be dangerous.",
+            },
+            "remediation_explanation": "Validate user input before calling custom_sink.",
+            "patched_code": "custom_sink(validate(user_input))",
+        })
+        res = parse_triage_response(hallucinated, self.finding, tier3_rag)
+        self.assertIsNone(res["contextual_risk"]["cvss_estimate"])
+        self.assertEqual(res["contextual_risk"]["cvss_vector"], "")
+        self.assertEqual(res["security_metadata"]["retrieval_tier"], "tier_3_zero_shot")
+        self.assertTrue(res["security_metadata"]["zero_shot_guardrail"])
+        self.assertTrue(res["security_metadata"]["cvss_guardrail_stripped"])
+
+
+class _StubBanditScanner:
+    """Fast deterministic Bandit stub for testing the bounded patch self-verification loop."""
+
+    def scan_code(self, raw_code: str) -> list[dict]:
+        findings: list[dict] = []
+        if "import subprocess" in raw_code:
+            findings.append({
+                "test_id": "B404",
+                "cwe_id": "CWE-78",
+                "line_number": 1,
+                "code_snippet": "import subprocess",
+                "issue_severity": "LOW",
+                "issue_confidence": "HIGH",
+            })
+        if "shell=True" in raw_code:
+            findings.append({
+                "test_id": "B602",
+                "cwe_id": "CWE-78",
+                "line_number": 2,
+                "code_snippet": "subprocess.Popen(cmd, shell=True)",
+                "issue_severity": "HIGH",
+                "issue_confidence": "HIGH",
+            })
+        if "eval(" in raw_code:
+            findings.append({
+                "test_id": "B307",
+                "cwe_id": "CWE-95",
+                "line_number": 2,
+                "code_snippet": "eval(x)",
+                "issue_severity": "MEDIUM",
+                "issue_confidence": "HIGH",
+            })
+        return findings
+
+
+class TestPatchSelfVerificationLoop(unittest.TestCase):
+    """Test ast.parse() + Bandit re-scan verification and max 2x bounded retry loop."""
+
+    def setUp(self):
+        self.finding = {
+            "test_id": "B602",
+            "cwe_id": "CWE-78",
+            "line_number": 4,
+            "code_snippet": "subprocess.Popen(cmd, shell=True)",
+            "issue_severity": "HIGH",
+            "issue_confidence": "HIGH",
+        }
+        self.rag_ctx = {
+            "cwe_id": "CWE-78",
+            "retrieval_tier": "tier_1_cwe",
+            "filter_applied": True,
+            "zero_shot_guardrail": False,
+            "total_matches": 1,
+            "chunks": [],
+            "formatted_context": "Use subprocess.run([...], shell=False).",
+        }
+        self.scanner = _StubBanditScanner()
+
+    @staticmethod
+    def _make_llm_reply(patched_code: str, verdict: str = "True Positive") -> _MockHTTPResponse:
+        return _MockHTTPResponse({
+            "message": {
+                "content": json.dumps({
+                    "verdict": verdict,
+                    "confidence": "High",
+                    "contextual_risk": {
+                        "severity": "High",
+                        "cvss_estimate": 8.8,
+                        "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                        "rationale": "Command injection via shell=True.",
+                    },
+                    "remediation_explanation": "Avoid shell=True and pass argument list.",
+                    "patched_code": patched_code,
+                })
+            }
+        })
+
+    def test_valid_patch_passes_on_first_attempt_and_ignores_low_b404(self):
+        orchestrator = LLMOrchestrator(scanner=self.scanner)
+        good_patch = "import subprocess\nsubprocess.run(['ping', '-c', '1', host], shell=False, check=True)"
+        with mock.patch(
+            "app.core.llm_orchestrator.requests.post",
+            return_value=self._make_llm_reply(good_patch),
+        ) as mock_post:
+            res = orchestrator.analyze_finding(self.finding, self.rag_ctx, user_code="subprocess.Popen(cmd, shell=True)")
+
+        self.assertEqual(mock_post.call_count, 1)
+        pv = res["patch_verification"]
+        self.assertEqual(pv["status"], "passed")
+        self.assertTrue(pv["ast_valid"])
+        self.assertTrue(pv["bandit_clean"])
+        self.assertEqual(pv["attempts"], 1)
+        self.assertEqual(pv["retries_used"], 0)
+        self.assertFalse(pv["escalate_to_chat"])
+
+    def test_syntax_error_triggers_retry_and_recovers(self):
+        orchestrator = LLMOrchestrator(scanner=self.scanner)
+        captured_messages: list[list[dict]] = []
+        responses = [
+            self._make_llm_reply("def ping(host:\n    subprocess.run(['ping', host])"),  # invalid syntax
+            self._make_llm_reply("import subprocess\ndef ping(host):\n    subprocess.run(['ping', host], shell=False)"),
+        ]
+
+        def fake_post(url: str, json: dict, timeout: int = 120):
+            captured_messages.append(list(json["messages"]))
+            return responses[len(captured_messages) - 1]
+
+        with mock.patch("app.core.llm_orchestrator.requests.post", side_effect=fake_post):
+            res = orchestrator.analyze_finding(self.finding, self.rag_ctx, user_code="subprocess.Popen(cmd, shell=True)")
+
+        self.assertEqual(len(captured_messages), 2)
+        self.assertIn("SyntaxError", captured_messages[1][-1]["content"])
+        pv = res["patch_verification"]
+        self.assertEqual(pv["status"], "passed")
+        self.assertEqual(pv["attempts"], 2)
+        self.assertEqual(pv["retries_used"], 1)
+        self.assertFalse(pv["escalate_to_chat"])
+
+    def test_bandit_failure_triggers_retry_and_recovers(self):
+        orchestrator = LLMOrchestrator(scanner=self.scanner)
+        captured_messages: list[list[dict]] = []
+        responses = [
+            self._make_llm_reply("import subprocess\nsubprocess.Popen(cmd, shell=True)"),  # still B602
+            self._make_llm_reply("import subprocess\nsubprocess.run(['ping', host], shell=False)"),
+        ]
+
+        def fake_post(url: str, json: dict, timeout: int = 120):
+            captured_messages.append(list(json["messages"]))
+            return responses[len(captured_messages) - 1]
+
+        with mock.patch("app.core.llm_orchestrator.requests.post", side_effect=fake_post):
+            res = orchestrator.analyze_finding(self.finding, self.rag_ctx, user_code="subprocess.Popen(cmd, shell=True)")
+
+        self.assertEqual(len(captured_messages), 2)
+        self.assertIn("B602", captured_messages[1][-1]["content"])
+        pv = res["patch_verification"]
+        self.assertEqual(pv["status"], "passed")
+        self.assertEqual(pv["attempts"], 2)
+        self.assertEqual(pv["retries_used"], 1)
+
+    def test_bounded_retry_caps_at_2_retries_and_escalates_to_chat(self):
+        orchestrator = LLMOrchestrator(scanner=self.scanner)
+        bad_patch = "import subprocess\nsubprocess.Popen(cmd, shell=True)"
+        with mock.patch(
+            "app.core.llm_orchestrator.requests.post",
+            return_value=self._make_llm_reply(bad_patch),
+        ) as mock_post:
+            res = orchestrator.analyze_finding(self.finding, self.rag_ctx, user_code=bad_patch)
+
+        # 1 initial + 2 retries = 3 total calls
+        self.assertEqual(mock_post.call_count, 3)
+        pv = res["patch_verification"]
+        self.assertEqual(pv["status"], "failed")
+        self.assertTrue(pv["ast_valid"])
+        self.assertFalse(pv["bandit_clean"])
+        self.assertEqual(pv["attempts"], 3)
+        self.assertEqual(pv["retries_used"], 2)
+        self.assertTrue(pv["escalate_to_chat"])
+        self.assertEqual(res["security_metadata"]["patch_verification_status"], "failed")
+        self.assertEqual(res["security_metadata"]["patch_retries_used"], 2)
+
+    def test_false_positive_skips_verification(self):
+        orchestrator = LLMOrchestrator(scanner=self.scanner)
+        with mock.patch(
+            "app.core.llm_orchestrator.requests.post",
+            return_value=self._make_llm_reply("", verdict="False Positive"),
+        ) as mock_post:
+            res = orchestrator.analyze_finding(self.finding, self.rag_ctx, user_code="subprocess.Popen(['ls'])")
+
+        self.assertEqual(mock_post.call_count, 1)
+        pv = res["patch_verification"]
+        self.assertEqual(pv["status"], "skipped")
+        self.assertEqual(pv["retries_used"], 0)
+        self.assertFalse(pv["escalate_to_chat"])
+
+    def test_verify_patch_code_detects_new_medium_or_high_bandit_flaw(self):
+        res = verify_patch_code(
+            patched_code="result = eval(user_input)",
+            finding=self.finding,
+            scanner=self.scanner,
+        )
+        self.assertEqual(res["status"], "failed")
+        self.assertTrue(res["ast_valid"])
+        self.assertFalse(res["bandit_clean"])
+        self.assertEqual(res["remaining_issues"][0]["test_id"], "B307")
+
+
+class TestFindingGroupingAndSeveritySort(unittest.TestCase):
+    """Test proximity clustering (same file, same CWE) and severity prioritization."""
+
+    def test_clusters_nearby_same_file_same_cwe_and_keeps_far_apart_separate(self):
+        findings = [
+            # BreakableFlask-style CWE-327 on lines 14, 15, 16 (should merge into 1)
+            {"filename": "main.py", "test_id": "B413", "cwe_id": "CWE-327", "line_number": 14, "code_snippet": "from Crypto.Cipher import AES", "issue_severity": "LOW", "issue_confidence": "HIGH"},
+            {"filename": "main.py", "test_id": "B303", "cwe_id": "CWE-327", "line_number": 15, "code_snippet": "hashlib.md5(x)", "issue_severity": "MEDIUM", "issue_confidence": "HIGH"},
+            {"filename": "main.py", "test_id": "B305", "cwe_id": "CWE-327", "line_number": 16, "code_snippet": "AES.new(k, AES.MODE_ECB)", "issue_severity": "MEDIUM", "issue_confidence": "HIGH"},
+            # BreakableFlask-style CWE-78 far apart at lines 172 and 379 (should stay 2 separate)
+            {"filename": "main.py", "test_id": "B602", "cwe_id": "CWE-78", "line_number": 379, "code_snippet": "subprocess.Popen(cmd2, shell=True)", "issue_severity": "HIGH", "issue_confidence": "HIGH"},
+            {"filename": "main.py", "test_id": "B605", "cwe_id": "CWE-78", "line_number": 172, "code_snippet": "os.popen(cmd1)", "issue_severity": "HIGH", "issue_confidence": "HIGH"},
+            # Same CWE-327 in a DIFFERENT file on line 14 (must NOT merge with main.py)
+            {"filename": "utils.py", "test_id": "B303", "cwe_id": "CWE-327", "line_number": 14, "code_snippet": "hashlib.sha1(y)", "issue_severity": "LOW", "issue_confidence": "MEDIUM"},
+        ]
+
+        grouped = group_and_prioritize_findings(findings, proximity_lines=15)
+
+        # 6 raw findings -> 4 grouped findings (3 CWE-327 in main.py merged into 1)
+        self.assertEqual(len(grouped), 4)
+
+        # Sorted by severity: HIGH (line 172), HIGH (line 379), MEDIUM (merged CWE-327), LOW (utils.py)
+        self.assertEqual([g["issue_severity"] for g in grouped], ["HIGH", "HIGH", "MEDIUM", "LOW"])
+        self.assertEqual(grouped[0]["cwe_id"], "CWE-78")
+        self.assertEqual(grouped[0]["line_number"], 172)
+        self.assertEqual(grouped[1]["cwe_id"], "CWE-78")
+        self.assertEqual(grouped[1]["line_number"], 379)
+
+        cwe327_main = grouped[2]
+        self.assertEqual(cwe327_main["filename"], "main.py")
+        self.assertEqual(cwe327_main["cwe_id"], "CWE-327")
+        self.assertEqual(cwe327_main["grouped_lines"], [14, 15, 16])
+        self.assertEqual(cwe327_main["grouped_count"], 3)
+        self.assertEqual(cwe327_main["grouped_test_ids"], ["B413", "B303", "B305"])
+
+        self.assertEqual(grouped[3]["filename"], "utils.py")
+
+    def test_extract_code_window_highlights_all_grouped_lines(self):
+        source = "\n".join(f"line_{i} = {i}" for i in range(1, 30))
+        window = extract_code_window(source, line_number=14, context_lines=2, highlight_lines=[14, 15, 16])
+        self.assertIn(">>>   14 | line_14 = 14", window)
+        self.assertIn(">>>   15 | line_15 = 15", window)
+        self.assertIn(">>>   16 | line_16 = 16", window)
+
 
 class TestLLMOrchestratorAndE2EPipeline(unittest.TestCase):
     """Test Ollama health checks, payload structure, masked logs, and real Bandit+RAG pipeline."""
@@ -296,10 +571,11 @@ class TestLLMOrchestratorAndE2EPipeline(unittest.TestCase):
                 report = orchestrator.run_hybrid_scan(target_path=sample_dir, top_k=4)
 
         self.assertGreaterEqual(report["summary"]["total_findings"], 3)
-        self.assertEqual(report["summary"]["analyzed"], report["summary"]["total_findings"])
-        self.assertEqual(report["summary"]["true_positives"], report["summary"]["total_findings"])
+        self.assertGreaterEqual(report["summary"]["grouped_findings"], 3)
+        self.assertEqual(report["summary"]["analyzed"], report["summary"]["grouped_findings"])
+        self.assertEqual(report["summary"]["true_positives"], report["summary"]["grouped_findings"])
         self.assertEqual(report["summary"]["errors"], 0)
-        self.assertEqual(len(captured_payloads), report["summary"]["total_findings"])
+        self.assertEqual(len(captured_payloads), report["summary"]["grouped_findings"])
 
         timing = report.get("timing", {})
         self.assertEqual(

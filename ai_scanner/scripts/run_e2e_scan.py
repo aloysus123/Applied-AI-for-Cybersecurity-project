@@ -30,6 +30,7 @@ from app.core.llm_orchestrator import (
     LLMOrchestrator,
     OllamaConfig,
     build_triage_messages,
+    group_and_prioritize_findings,
 )
 from app.core.rag_engine import get_rag_engine
 from app.core.scanner import BanditScanner
@@ -80,7 +81,9 @@ class _MockOllamaResponse:
 def _mock_ollama_post(url: str, json: dict[str, Any], timeout: int = 120) -> _MockOllamaResponse:
     """Generate deterministic structured JSON triage grounded in retrieved RAG context."""
     messages = json.get("messages") or []
+    sys_msg = next((m.get("content", "") for m in messages if m.get("role") == "system"), "")
     user_msg = next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
+    zero_shot = "NO-INVENTED-CVSS GUARDRAIL" in sys_msg
     finding = _extract_finding_from_prompt(user_msg)
     cwe_id = finding.get("cwe_id", "CWE-UNKNOWN")
     test_id = finding.get("test_id", "UNKNOWN")
@@ -95,8 +98,8 @@ def _mock_ollama_post(url: str, json: dict[str, Any], timeout: int = 120) -> _Mo
         "confidence": "High",
         "contextual_risk": {
             "severity": severity,
-            "cvss_estimate": cvss_map.get(severity, 7.5),
-            "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+            "cvss_estimate": None if zero_shot else cvss_map.get(severity, 7.5),
+            "cvss_vector": "" if zero_shot else "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
             "rationale": (
                 f"Bandit rule {test_id} ({cwe_id}) flagged untrusted input reaching a dangerous Python sink."
             ),
@@ -112,6 +115,7 @@ def _mock_ollama_post(url: str, json: dict[str, Any], timeout: int = 120) -> _Mo
 
 def _print_stage_details(
     target_label: str,
+    raw_count: int,
     findings: list[dict[str, Any]],
     rag_contexts: list[dict[str, Any]],
     prompts: list[tuple[list[dict[str, str]], dict[str, Any]]],
@@ -119,11 +123,23 @@ def _print_stage_details(
 ) -> None:
     """Display Stage 1 (Bandit), Stage 2 (ChromaDB), and optionally isolated prompts."""
     print(f"=== Target: {target_label} ===")
-    print(f"\n[Stage 1: Bandit SAST] Found {len(findings)} finding(s)")
+    merged_note = (
+        f" (clustered from {raw_count} raw findings, sorted by severity)"
+        if raw_count != len(findings)
+        else " (sorted by severity)"
+    )
+    print(f"\n[Stage 1: Bandit SAST] {len(findings)} finding(s){merged_note}")
     for idx, f in enumerate(findings, start=1):
-        loc = f"{f.get('filename', '<inline>')}:{f.get('line_number', 0)}"
+        grouped_lines = f.get("grouped_lines")
+        if grouped_lines and len(grouped_lines) > 1:
+            line_desc = f"lines {grouped_lines}"
+            test_desc = ",".join(f.get("grouped_test_ids") or [str(f.get("test_id"))])
+        else:
+            line_desc = f"{f.get('line_number', 0)}"
+            test_desc = str(f.get("test_id"))
+        loc = f"{f.get('filename', '<inline>')}:{line_desc}"
         print(
-            f"  {idx}. [{f.get('test_id')}] {f.get('cwe_id')} | "
+            f"  {idx}. [{test_desc}] {f.get('cwe_id')} | "
             f"Severity={f.get('issue_severity')} Confidence={f.get('issue_confidence')} | {loc}"
         )
 
@@ -131,7 +147,9 @@ def _print_stage_details(
     for idx, (f, ctx) in enumerate(zip(findings, rag_contexts), start=1):
         titles = [f"{c.get('doc_type')}:{c.get('title')}" for c in ctx.get("chunks", [])[:3]]
         print(
-            f"  {idx}. {f.get('cwe_id')} -> filter_applied={ctx.get('filter_applied')} "
+            f"  {idx}. {f.get('cwe_id')} -> tier={ctx.get('retrieval_tier')} "
+            f"filter_applied={ctx.get('filter_applied')} "
+            f"zero_shot_guardrail={ctx.get('zero_shot_guardrail')} "
             f"matches={ctx.get('total_matches')} | Top refs: {titles}"
         )
 
@@ -175,13 +193,15 @@ def main() -> int:
 
     if args.code is not None:
         target_label = "<inline_code>"
-        findings = scanner.scan_code(args.code)
+        raw_findings = scanner.scan_code(args.code)
     else:
         if not args.target.exists():
             print(f"Error: Target path not found: {args.target}", file=sys.stderr)
             return 1
         target_label = str(args.target)
-        findings = scanner.scan_path(target_label)
+        raw_findings = scanner.scan_path(target_label)
+
+    findings = group_and_prioritize_findings(raw_findings)
 
     if args.max_findings is not None and args.max_findings >= 0:
         findings_to_process = findings[: args.max_findings]
@@ -231,6 +251,7 @@ def main() -> int:
     if not args.as_json:
         _print_stage_details(
             target_label=target_label,
+            raw_count=len(raw_findings),
             findings=findings_to_process,
             rag_contexts=rag_contexts,
             prompts=prompts,
@@ -275,6 +296,14 @@ def main() -> int:
         if "error" in item:
             print(f"Error: {item['error']}")
         else:
+            pv = item.get("patch_verification") or {}
+            if pv:
+                esc = " | ESCALATE TO AI CHAT" if pv.get("escalate_to_chat") else ""
+                print(
+                    f"[Patch Verification: {pv.get('status')} | "
+                    f"ast_valid={pv.get('ast_valid')} | bandit_clean={pv.get('bandit_clean')} | "
+                    f"attempts={pv.get('attempts')} | retries={pv.get('retries_used')}{esc}]"
+                )
             print(item["markdown_report"])
 
     wall_elapsed_s = time.perf_counter() - overall_start
