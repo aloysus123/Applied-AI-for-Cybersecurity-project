@@ -1,7 +1,7 @@
-# Local AI-Assisted Hybrid Code Vulnerability Scanner
+# SentinelCode — Local AI-Assisted Hybrid Code Vulnerability Scanner
 
 > **IT2527 Applied AI for Cybersecurity** — Proof-of-Concept (PoC)  
-> An air-gapped, defense-in-depth vulnerability triage and remediation system combining deterministic SAST (`Bandit`) with local LLM reasoning (`Qwen 2.5 Coder`) and Retrieval-Augmented Generation (`ChromaDB`).
+> An air-gapped, defense-in-depth vulnerability triage and remediation platform combining deterministic SAST (`Bandit`), grounded offline Retrieval-Augmented Generation (`ChromaDB`), and local LLM reasoning (`Qwen 2.5 Coder` via `Ollama`).
 
 ---
 
@@ -12,9 +12,10 @@
 - [Technology Stack](#technology-stack)
 - [Defense-in-Depth Security Controls](#defense-in-depth-security-controls)
 - [Prerequisites](#prerequisites)
-- [Setup & Installation](#setup--installation)
-- [CLI Usage (Local AI Scanner)](#cli-usage-local-ai-scanner)
-- [Usage Workflow](#usage-workflow)
+- [Initial Setup](#initial-setup)
+- [Running the Web Application](#running-the-web-application)
+- [Using the CLI Tool](#using-the-cli-tool)
+- [Running Tests](#running-tests)
 - [Team Allocation (Scenario A)](#team-allocation-scenario-a)
 - [References](#references)
 
@@ -28,27 +29,30 @@ Conversely, while cloud-based Large Language Models (LLMs) excel at analyzing co
 ---
 
 ## Proposed Solution
-This project delivers a completely **air-gapped, hybrid vulnerability scanner** that pairs deterministic SAST screening with a local AI reasoning engine—operating 100% on local hardware to guarantee **zero IP leakage**.
+SentinelCode delivers a completely **air-gapped, hybrid vulnerability scanner** that pairs deterministic SAST screening with a local AI reasoning engine—operating 100% on local hardware to guarantee **zero IP leakage**.
 
-1. **Deterministic SAST Screening (`Bandit`):** Scans target Python source code locally to pinpoint exact line numbers, CWE classifications, and baseline severity/confidence ratings without guesswork.
-2. **Grounded Knowledge Retrieval (`RAG`):** Uses a local vector database (`ChromaDB`) to cross-reference Bandit's findings against curated **OWASP Top 10** guidelines, **NVD** reference data, and verified remediation patch datasets.
-3. **Local AI Triage & Remediation (`Qwen 2.5 Coder`):** Feeds the structured SAST findings and retrieved security context into a locally hosted `qwen2.5-coder` model via **Ollama**. The model filters out false positives, contextualizes CVSS risk severity, and generates secure, context-aware code patches.
+1. **Deterministic SAST Screening (`Bandit`):** Scans target Python source code (snippets, single `.py` files, or entire project folders) locally to pinpoint exact line numbers, CWE classifications, and baseline severity/confidence ratings without guesswork.
+2. **Grounded Knowledge Retrieval (`ChromaDB` 3-Tier RAG):** Cross-references Bandit's findings against curated **OWASP Top 10** guidelines, **OWASP Cheat Sheets**, **MITRE CWE**, **NVD CVE** records, and verified Python remediation patch pairs using offline ONNX embeddings (`all-MiniLM-L6-v2`).
+3. **Local AI Triage & Verified Remediation (`Qwen 2.5 Coder` via `Ollama`):** Feeds delimiter-isolated SAST findings and retrieved security context into a locally hosted `qwen2.5-coder` model. The model filters false positives, estimates CVSS v3.1 risk, generates context-aware code patches, and runs an automated **AST syntax + Bandit re-scan verification loop** (up to 2 bounded retries).
 
 ---
 
 ## System Architecture & Pipeline
 
 ```text
-[ User / Developer ]
-        │  (HTTPS / TLS via Nginx)
-        ▼
-[ Web Portal (Streamlit / Flask) ] ──► RBAC, Rate Limiting & Input Sanitization
-        │
-        ├──► 1. [ Bandit SAST Engine ] ──► Flags CWE, Line Numbers & Baseline Severity
-        │
-        ├──► 2. [ ChromaDB (AES-256) ] ──► Retrieves OWASP Top 10, NVD & Patch Context
-        │
-        └──► 3. [ Ollama (qwen2.5-coder) ] ──► Filters False Positives, Explains CVSS Risk & Generates Patch
+[ Developer / Analyst Browser ]          [ CLI (run_e2e_scan.py --user ...) ]
+              │                                           │
+              ▼                                           ▼
+[ SentinelCode Web Server (Uvicorn ASGI + React SPA) ] ◄──┴──► [ SQLite (app.db) ]
+  • bcrypt + HMAC-SHA256 HttpOnly Session Auth
+  • Per-user/IP Rate Limiting & Path/Input Sanitization
+              │
+              ├──► 1. [ Bandit SAST Engine ] ──► Flags CWE, Line Numbers & Baseline Severity
+              │
+              ├──► 2. [ ChromaDB (Offline ONNX) ] ──► 3-Tier OWASP / MITRE CWE / NVD / Patch RAG
+              │
+              └──► 3. [ Local Ollama (qwen2.5-coder) ] ──► Delimiter-Isolated Triage,
+                                                          CVSS Risk & AST+Bandit Patch Verification
 ```
 
 ---
@@ -58,10 +62,11 @@ This project delivers a completely **air-gapped, hybrid vulnerability scanner** 
 | Component | Technology | Purpose |
 | :--- | :--- | :--- |
 | **Static Analysis (SAST)** | Bandit | Deterministic Python AST-based vulnerability scanning |
-| **Local AI Engine** | Ollama (`qwen2.5-coder:7b` / `3b`) | Local semantic code triage, risk contextualization, and patch generation |
-| **Vector Database (RAG)** | ChromaDB | Local semantic storage for OWASP Top 10, NVD, and patch datasets |
-| **Web Frontend / API** | Python (Streamlit / Flask) | User interface and backend orchestration |
-| **Security & Infrastructure** | Nginx, Docker, AES-256 | Reverse proxy with TLS, network isolation, and encryption at rest |
+| **Local AI Engine** | Ollama (`qwen2.5-coder:7b` / `3b`) | Local semantic triage, CVSS risk contextualization, patch generation, and security chat |
+| **Vector Database (RAG)** | ChromaDB + ONNX (`all-MiniLM-L6-v2`) | 100% offline semantic store for OWASP Top 10, Cheat Sheets, MITRE CWE, NVD, and Python patches |
+| **Backend API & Persistence** | Python ASGI (`Uvicorn`), SQLite, `bcrypt` | Modular REST API (`ai_scanner/app/routes/`), background scan jobs, RBAC auth, and per-user history |
+| **Web Frontend** | React, TypeScript, Vite, Tailwind CSS v4 | SentinelCode "Obsidian Lens" UI served directly by `ai_scanner/run.py` |
+| **Security & Infrastructure** | Prompt Isolation, Rate Limiting, Nginx/Docker | Defense-in-depth application, data, and network hardening |
 
 ---
 
@@ -69,14 +74,15 @@ This project delivers a completely **air-gapped, hybrid vulnerability scanner** 
 To protect the local AI pipeline against adversarial threats and unauthorized access, security controls are enforced across three architectural layers:
 
 ### 1. Application Layer
-* **Prompt Injection Defense:** Input sanitization scrubbing untrusted code comments and Bandit outputs before LLM prompt assembly.
-* **Output Encoding:** Safe rendering of generated explanations and code diffs to prevent Cross-Site Scripting (XSS).
-* **Access & Abuse Controls:** Role-Based Access Control (RBAC) authentication and per-user LLM query rate-limiting.
+* **Prompt Injection Defense:** Input sanitization (`ai_scanner/app/security/sanitizer.py`) strips invisible/bidi control characters, neutralizes delimiter/ChatML breakout tokens, and isolates untrusted code inside `[UNTRUSTED_CODE_SNIPPET]...[/UNTRUSTED_CODE_SNIPPET]` tags.
+* **Air-Gapped Endpoint Enforcement:** `OllamaConfig` validates that Ollama requests stay on loopback/private/Docker-internal hosts only.
+* **Access & Abuse Controls:** `bcrypt` password hashing, HMAC-SHA256 signed `HttpOnly` session cookies, row-level SQLite user isolation, path-traversal blocking on folder uploads, and sliding-window rate limiting.
+* **HTTP Hardening:** Responses enforce `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: strict-origin-when-cross-origin`.
 
 ### 2. Data & Storage Layer
-* **Encryption at Rest:** AES-256 encryption protecting the ChromaDB vector store and local NVD/OWASP knowledge datasets.
-* **Secret Management:** Secure environment variable handling without hardcoded credentials.
-* **Log Privacy:** Masked application logging to prevent sensitive source code snippets from leaking into system logs.
+* **Encryption at Rest Hook:** Coordinated `StorageSecurityHook` (`CHROMA_ENCRYPTION_KEY`) and AES-256 storage protection for local ChromaDB datasets.
+* **Secret Management:** Runtime signing keys via `SENTINEL_SECRET_KEY` (or local `0600` key file) without hardcoded credentials.
+* **Log Privacy:** Masked application logging (`mask_sensitive_text`) preventing raw source code snippets or inline credentials from leaking into logs.
 
 ### 3. System & Network Layer
 * **Container Hardening:** Multi-container deployment running with least-privilege, non-root container users.
@@ -86,92 +92,132 @@ To protect the local AI pipeline against adversarial threats and unauthorized ac
 ---
 
 ## Prerequisites
-* **Operating System:** Linux, Windows (WSL2), or macOS
-* **Hardware:** Minimum 32GB System RAM; Dedicated GPU (6GB+ VRAM recommended for `qwen2.5-coder:7b`, or 4GB VRAM for `qwen2.5-coder:3b`)
-* **Software:** Python 3.10+, Docker, Docker Compose, [Ollama](https://ollama.com/)
+* **Operating System:** Windows, Linux (or WSL2), or macOS
+* **Python:** Python **3.12+**
+* **Node.js:** Node.js **18+** (with `npm`) for building the React frontend
+* **Local AI Runtime:** [Ollama](https://ollama.com/) with `qwen2.5-coder:7b` (6GB+ VRAM recommended) or `qwen2.5-coder:3b` (4GB VRAM):
+  ```bash
+  ollama serve
+  ollama pull qwen2.5-coder:7b   # or: ollama pull qwen2.5-coder:3b
+  ```
 
 ---
 
-## Setup & Installation
+## Initial Setup
 
-### 1. Install and Start Ollama
-Download and install Ollama from [ollama.com](https://ollama.com/), then pull the Qwen 2.5 Coder model:
-
+### 1. Clone the Repository
 ```bash
-# Recommended for 6GB+ VRAM
-ollama run qwen2.5-coder:7b
-
-# Alternative for 4GB VRAM hardware profiles
-# ollama run qwen2.5-coder:3b
+git clone <your-repo-url>
+cd Applied-AI-for-Cybersecurity-project
 ```
 
-### 2. Clone the Repository
-
-```bash
-git clone https://github.com/your-org/local-ai-vuln-scanner.git
-cd local-ai-vuln-scanner
+### 2. Set Up the Python Virtual Environment & Dependencies
+**Windows (PowerShell):**
+```powershell
+python -m venv ai_scanner\venv
+ai_scanner\venv\Scripts\python.exe -m pip install -r ai_scanner\requirements.txt
 ```
 
-### 3. Environment Setup
-Create a virtual environment and install dependencies (including `bandit` and `chromadb`):
-
+**Linux / macOS:**
 ```bash
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-pip install -r requirements.txt
+python3 -m venv ai_scanner/venv
+ai_scanner/venv/bin/python -m pip install -r ai_scanner/requirements.txt
 ```
 
-### 4. Initialize the RAG Vector Database
-Ingest the OWASP Top 10 guidelines, NVD reference records, and remediation patch datasets into the encrypted local ChromaDB instance:
+### 3. Build / Index the Local ChromaDB RAG Knowledge Base
+Preprocessed OWASP Top 10, Cheat Sheet, MITRE CWE, NVD CVE, and Python patch datasets are stored in `ai_scanner/data/processed/` (regenerated from raw datasets via `ai_scanner/scripts/ingest_dataset.py` if needed). To build or rebuild the local ChromaDB vector store (`ai_scanner/data/chroma_db`):
 
-```bash
-python scripts/ingest_dataset.py
+**Windows (PowerShell):**
+```powershell
+cd ai_scanner
+.\venv\Scripts\python.exe -m app.core.rag_engine --build --reset
+.\venv\Scripts\python.exe -m app.core.rag_engine --stats
+cd ..
 ```
 
-### 5. Launch the Application Stack
-Build and start the isolated services (Web UI, Bandit Worker, ChromaDB, Nginx Reverse Proxy) using Docker Compose:
-
+**Linux / macOS:**
 ```bash
-docker-compose up --build
+cd ai_scanner
+./venv/bin/python -m app.core.rag_engine --build --reset
+./venv/bin/python -m app.core.rag_engine --stats
+cd ..
 ```
 
-Access the web portal securely at `https://localhost:8443`.
+### 4. Build the React Frontend
+```bash
+cd ai_scanner/frontend
+npm install
+npm run build
+cd ../..
+```
+
+> **Frontend Development Mode (optional):** To run Vite with hot-module reload alongside the backend API on port `5000`, run `npm run dev` inside `ai_scanner/frontend` and open `http://localhost:5173` (CORS + cookies are preconfigured for `localhost:5173`).
 
 ---
 
-## CLI Usage (Local AI Scanner)
-You can run the full hybrid pipeline (**Bandit SAST → ChromaDB RAG → Local Ollama `qwen2.5-coder`**) directly from the terminal using `ai_scanner/scripts/run_e2e_scan.py`.
+## Running the Web Application
 
-### Prerequisites
-Make sure Ollama is running locally and your chosen model is pulled:
+### Start the Server
+Make sure Ollama is running (`ollama serve`) if you want live AI triage, patch verification, and chat, then launch the SentinelCode web server:
 
-```bash
-ollama serve
-ollama pull qwen2.5-coder:7b   # or qwen2.5-coder:3b for 4GB VRAM
+**Windows (PowerShell):**
+```powershell
+ai_scanner\venv\Scripts\python.exe ai_scanner\run.py --host 127.0.0.1 --port 5000
 ```
+
+**Linux / macOS:**
+```bash
+ai_scanner/venv/bin/python ai_scanner/run.py --host 127.0.0.1 --port 5000
+```
+
+Open **`http://127.0.0.1:5000`** in your browser.
+
+### Web App Feature Walkthrough
+1. **Register & Sign In:** Create a local account (stored in `ai_scanner/data/app.db` with `bcrypt` password hashing) and sign in with an `HttpOnly` signed session cookie.
+2. **New Scan:**
+   * **Single File / Paste:** Paste Python code directly into the line-numbered editor or upload/drag-and-drop a `.py` file.
+   * **Recursive Folder Scan:** Click **Select folder** (or drag-and-drop a project folder) to recursively scan up to 200 `.py` files (automatically excluding `venv/`, `.venv/`, `node_modules/`, `__pycache__/`, `.git/`, `dist/`, and `build/`).
+   * Configure per-scan options (Ollama model, RAG `top_k`, max findings, proximity grouping, and AST+Bandit patch verification) and monitor real-time 5-stage progress during execution.
+3. **Findings & Remediation:**
+   * Browse any historical scan from the **All Scans** picker.
+   * Inspect real Bandit rule IDs, CWE/OWASP classifications, relative file paths for directory scans, CVSS v3.1 score + expandable vector toggle, ChromaDB RAG citations, and AST+Bandit patch verification badges.
+   * Review remediations in the sticky **Secure Patch** panel (unified or split line-by-line diff) and export any scan as structured JSON (`/api/scans/{id}/export`).
+4. **Security Assistant:** Ask general AppSec questions or click **Ask about this issue** on any finding to attach its code, patch, and ChromaDB RAG references into a persisted local Ollama conversation (with inline **Clear chat**).
+5. **Security Overview:** Track your `7d` / `30d` / `90d` security posture score, vulnerability trend chart, risk distribution, top CWEs, and recent scans (single-file and folder/CLI scans).
+6. **Settings:** Persist default scan preferences, check live **Bandit / ChromaDB / Ollama / SQLite** health diagnostics, and run direct ChromaDB RAG knowledge lookups by CWE or snippet.
+
+> **Graceful Offline Behavior:** If Ollama is stopped or the configured model is not pulled, SentinelCode never falls back to fake or mocked findings—deterministic **Bandit SAST** and **ChromaDB RAG** references still execute, save to SQLite, and display with a clear status banner; Security Assistant chat returns a clear offline notice alongside retrieved RAG references.
+
+---
+
+## Using the CLI Tool
+
+You can run the full hybrid pipeline (**Bandit SAST → ChromaDB RAG → Local Ollama `qwen2.5-coder`**) directly from the terminal using `ai_scanner/scripts/run_e2e_scan.py`, and optionally **sync CLI scan results directly into the Web UI database** (`ai_scanner/data/app.db`).
 
 ### Common Commands
 
 ```bash
-# 1. Run against the default sample file (ai_scanner/tests/sample_vuln_code/cmdi_example.py)
-python ai_scanner/scripts/run_e2e_scan.py
+# 1. Scan a single Python file
+ai_scanner/venv/Scripts/python.exe ai_scanner/scripts/run_e2e_scan.py --target ai_scanner/tests/sample_vuln_code/sqli_example.py
 
-# 2. Scan a specific Python file or entire directory
-python ai_scanner/scripts/run_e2e_scan.py --target ai_scanner/tests/sample_vuln_code/sqli_example.py
-python ai_scanner/scripts/run_e2e_scan.py --target vulnerable_apps/breakableflask-master --max-findings 5
+# 2. Recursively scan an entire project folder
+ai_scanner/venv/Scripts/python.exe ai_scanner/scripts/run_e2e_scan.py --target vulnerable_apps/breakableflask-master --max-findings 5
 
-# 3. Scan an inline Python code snippet
-python ai_scanner/scripts/run_e2e_scan.py --code "import subprocess; subprocess.Popen('ls', shell=True)"
+# 3. Scan an inline Python snippet
+ai_scanner/venv/Scripts/python.exe ai_scanner/scripts/run_e2e_scan.py --code "import subprocess; subprocess.Popen('ls', shell=True)"
 
-# 4. Select a lighter local Ollama model (e.g., 3B for lower VRAM)
-python ai_scanner/scripts/run_e2e_scan.py --model qwen2.5-coder:3b --target ai_scanner/tests/sample_vuln_code/hardcoded_secrets.py
+# 4. List registered Web UI users in ai_scanner/data/app.db
+ai_scanner/venv/Scripts/python.exe ai_scanner/scripts/run_e2e_scan.py --list-users
 
-# 5. Output a structured JSON report and inspect prompt-injection isolation tags
-python ai_scanner/scripts/run_e2e_scan.py --json --show-prompt
+# 5. Scan a file or folder AND save results directly into the Web UI for a user
+ai_scanner/venv/Scripts/python.exe ai_scanner/scripts/run_e2e_scan.py --target vulnerable_apps/breakableflask-master --user your_username
 
-# 6. Test the pipeline offline without Ollama running (uses grounded ChromaDB patches)
-python ai_scanner/scripts/run_e2e_scan.py --mock-llm
+# 6. Use a lighter 3B model, emit JSON, or test offline without Ollama running
+ai_scanner/venv/Scripts/python.exe ai_scanner/scripts/run_e2e_scan.py --model qwen2.5-coder:3b --target ai_scanner/tests/sample_vuln_code/hardcoded_secrets.py
+ai_scanner/venv/Scripts/python.exe ai_scanner/scripts/run_e2e_scan.py --json --show-prompt
+ai_scanner/venv/Scripts/python.exe ai_scanner/scripts/run_e2e_scan.py --mock-llm --user your_username
 ```
+*(On Linux/macOS, replace `ai_scanner/venv/Scripts/python.exe` with `ai_scanner/venv/bin/python`.)*
 
 ### CLI Options Reference
 
@@ -179,24 +225,42 @@ python ai_scanner/scripts/run_e2e_scan.py --mock-llm
 | :--- | :--- | :--- |
 | `--target <path>` | `ai_scanner/tests/sample_vuln_code/cmdi_example.py` | Python file or directory to scan |
 | `--code`, `-c <code>` | `None` | Inline Python snippet to scan instead of a file/directory |
+| `--user <username_or_email>` | `None` | Save the completed scan into `app.db` for this Web UI user (prints `scan_id` and `http://127.0.0.1:5000`) |
+| `--user-id <int>` | `None` | Save the completed scan into `app.db` for this numeric user ID |
+| `--db <path>` | `ai_scanner/data/app.db` | Override the SQLite database path used by `--user` / `--list-users` |
+| `--list-users` | `False` | List registered users (`id`, `username`, `email`, `role`) in `app.db` and exit |
 | `--model <tag>` | `qwen2.5-coder:7b` | Local Ollama model tag to use for triage and patch generation |
 | `--base-url <url>` | `http://127.0.0.1:11434` | Local/private Ollama API endpoint (enforces air-gapped hosts) |
 | `--top-k <int>` | `5` | Number of ChromaDB RAG reference chunks retrieved per finding |
-| `--max-findings <int>` | `None` | Cap the maximum number of Bandit findings sent to the LLM |
+| `--max-findings <int>` | `None` | Cap the maximum number of grouped Bandit findings sent to the LLM |
 | `--show-prompt` | `False` | Print the delimiter-isolated prompts sent to the model |
 | `--json` | `False` | Emit the full triage report as structured JSON |
 | `--mock-llm` | `False` | Simulate local Ollama responses offline using retrieved ChromaDB patches |
 
 ---
 
-## Usage Workflow
-1. **Authenticate:** Log in to the web portal using authorized RBAC credentials.
-2. **Submit Code:** Paste a Python code snippet or upload a `.py` file into the scanner interface.
-3. **Hybrid Scan & Triage:**
-   * **Bandit** executes an initial static scan to flag potential vulnerabilities.
-   * **ChromaDB** retrieves matching OWASP Top 10 rules, NVD severity references, and secure coding patterns.
-   * **Qwen 2.5 Coder** evaluates the surrounding code context to suppress false positives, explain contextual risk, and generate a remediated code diff.
-4. **Review & Export:** Inspect the prioritized vulnerability report, CVSS risk context, and copy or export the suggested patch.
+## Running Tests
+
+### Backend Test Suite
+Runs all unit and API integration tests (`test_bandit_rag.py`, `test_database.py`, `test_llm_orchestrator.py`, `test_web_api.py`):
+
+**Windows (PowerShell):**
+```powershell
+ai_scanner\venv\Scripts\python.exe -m unittest discover -s ai_scanner\tests -v
+```
+
+**Linux / macOS:**
+```bash
+ai_scanner/venv/bin/python -m unittest discover -s ai_scanner/tests -v
+```
+
+### Frontend Verification
+```bash
+cd ai_scanner/frontend
+npm run typecheck
+npm run lint
+npm run build
+```
 
 ---
 
