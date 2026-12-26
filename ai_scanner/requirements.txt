@@ -1,0 +1,8 @@
+bandit>=1.7.0
+chromadb>=0.5.0  # Includes local ONNX Runtime + all-MiniLM-L6-v2 offline embedder
+requests>=2.31.0  # Local Ollama HTTP orchestration
+uvicorn>=0.30.0  # Local ASGI web server for SentinelCode API & SPA
+bcrypt>=4.0.0  # Password hashing for authenticated RBAC sessions
+httpx>=0.27.0  # Async ASGI test client for API integration tests
+# Optional offline embedding backends (uncomment if switching from default ONNX):
+# sentence-transformers>=2.6.0

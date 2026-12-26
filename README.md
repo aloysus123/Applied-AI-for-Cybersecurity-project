@@ -13,6 +13,7 @@
 - [Defense-in-Depth Security Controls](#defense-in-depth-security-controls)
 - [Prerequisites](#prerequisites)
 - [Setup & Installation](#setup--installation)
+- [CLI Usage (Local AI Scanner)](#cli-usage-local-ai-scanner)
 - [Usage Workflow](#usage-workflow)
 - [Team Allocation (Scenario A)](#team-allocation-scenario-a)
 - [References](#references)
@@ -135,6 +136,56 @@ docker-compose up --build
 ```
 
 Access the web portal securely at `https://localhost:8443`.
+
+---
+
+## CLI Usage (Local AI Scanner)
+You can run the full hybrid pipeline (**Bandit SAST → ChromaDB RAG → Local Ollama `qwen2.5-coder`**) directly from the terminal using `ai_scanner/scripts/run_e2e_scan.py`.
+
+### Prerequisites
+Make sure Ollama is running locally and your chosen model is pulled:
+
+```bash
+ollama serve
+ollama pull qwen2.5-coder:7b   # or qwen2.5-coder:3b for 4GB VRAM
+```
+
+### Common Commands
+
+```bash
+# 1. Run against the default sample file (ai_scanner/tests/sample_vuln_code/cmdi_example.py)
+python ai_scanner/scripts/run_e2e_scan.py
+
+# 2. Scan a specific Python file or entire directory
+python ai_scanner/scripts/run_e2e_scan.py --target ai_scanner/tests/sample_vuln_code/sqli_example.py
+python ai_scanner/scripts/run_e2e_scan.py --target vulnerable_apps/breakableflask-master --max-findings 5
+
+# 3. Scan an inline Python code snippet
+python ai_scanner/scripts/run_e2e_scan.py --code "import subprocess; subprocess.Popen('ls', shell=True)"
+
+# 4. Select a lighter local Ollama model (e.g., 3B for lower VRAM)
+python ai_scanner/scripts/run_e2e_scan.py --model qwen2.5-coder:3b --target ai_scanner/tests/sample_vuln_code/hardcoded_secrets.py
+
+# 5. Output a structured JSON report and inspect prompt-injection isolation tags
+python ai_scanner/scripts/run_e2e_scan.py --json --show-prompt
+
+# 6. Test the pipeline offline without Ollama running (uses grounded ChromaDB patches)
+python ai_scanner/scripts/run_e2e_scan.py --mock-llm
+```
+
+### CLI Options Reference
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--target <path>` | `ai_scanner/tests/sample_vuln_code/cmdi_example.py` | Python file or directory to scan |
+| `--code`, `-c <code>` | `None` | Inline Python snippet to scan instead of a file/directory |
+| `--model <tag>` | `qwen2.5-coder:7b` | Local Ollama model tag to use for triage and patch generation |
+| `--base-url <url>` | `http://127.0.0.1:11434` | Local/private Ollama API endpoint (enforces air-gapped hosts) |
+| `--top-k <int>` | `5` | Number of ChromaDB RAG reference chunks retrieved per finding |
+| `--max-findings <int>` | `None` | Cap the maximum number of Bandit findings sent to the LLM |
+| `--show-prompt` | `False` | Print the delimiter-isolated prompts sent to the model |
+| `--json` | `False` | Emit the full triage report as structured JSON |
+| `--mock-llm` | `False` | Simulate local Ollama responses offline using retrieved ChromaDB patches |
 
 ---
 
